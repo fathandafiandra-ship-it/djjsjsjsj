@@ -1,0 +1,98 @@
+name: Build levipack
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tulis source
+        run: |
+          cat > mod.cpp <<'CPP'
+          #include <EGL/egl.h>
+          #include <GLES2/gl2.h>
+          #include <android/log.h>
+          #include <dlfcn.h>
+          namespace pl::memory {
+          enum class HookPriority : int { Normal = 200 };
+          int hook(void*, void*, void**, HookPriority);
+          }
+          #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "CGMButtons", __VA_ARGS__)
+          typedef EGLBoolean (*Swap)(EGLDisplay, EGLSurface);
+          static Swap original;
+          // 0 = latar, 1 = gambar
+          static const char* FIRE[9] = {"000010000","001111100","010010010","010000010","111010111","010000010","010010010","001111100","000010000"};
+          static const char* RELOAD[9] = {"000000000","001111010","010000110","100001110","100000000","100000010","010000100","001111000","000000000"};
+          static void rect(int x, int y, int w, int h, float g, float r) {
+            glScissor(x, y, w, h);
+            glClearColor(r, g, g, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+          }
+          static void icon(const char* const* bits, int x, int y, int px) {
+            rect(x - px, y - px, px * 11, px * 11, 0.15f, 0.15f);
+            for (int row = 0; row < 9; row++)
+              for (int col = 0; col < 9; col++)
+                if (bits[row][col] == '1') rect(x + col * px, y + (8 - row) * px, px, px, 1.0f, 1.0f);
+          }
+          static EGLBoolean detour(EGLDisplay d, EGLSurface s) {
+            EGLint w = 0, h = 0;
+            eglQuerySurface(d, s, EGL_WIDTH, &w);
+            eglQuerySurface(d, s, EGL_HEIGHT, &h);
+            if (w > 0 && h > 0) {
+              GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST), mask[4];
+              GLint box[4], fbo;
+              GLfloat color[4];
+              glGetIntegerv(GL_SCISSOR_BOX, box);
+              glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
+              glGetFloatv(GL_COLOR_CLEAR_VALUE, color);
+              glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+              glBindFramebuffer(GL_FRAMEBUFFER, 0);
+              glEnable(GL_SCISSOR_TEST);
+              glColorMask(1, 1, 1, 1);
+              int px = h / 80;
+              icon(FIRE, w * 78 / 100, h * 45 / 100, px);
+              icon(RELOAD, w * 88 / 100, h * 45 / 100, px);
+              glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+              glScissor(box[0], box[1], box[2], box[3]);
+              glClearColor(color[0], color[1], color[2], color[3]);
+              glColorMask(mask[0], mask[1], mask[2], mask[3]);
+              if (!scissor) glDisable(GL_SCISSOR_TEST);
+            }
+            return original(d, s);
+          }
+          static void install() {
+            static bool done = false;
+            if (done) return;
+            done = true;
+            void* lib = dlopen("libEGL.so", RTLD_NOW);
+            void* target = lib ? dlsym(lib, "eglSwapBuffers") : nullptr;
+            int result = target ? pl::memory::hook(target, (void*)detour, (void**)&original, pl::memory::HookPriority::Normal) : -1;
+            LOG("hook eglSwapBuffers: %d", result);
+          }
+          __attribute__((constructor)) static void onOpen() { install(); }
+          CPP
+          cat > stub.cpp <<'CPP'
+          namespace pl::memory {
+          enum class HookPriority : int { Normal = 200 };
+          int hook(void*, void*, void**, HookPriority) { return -1; }
+          }
+          CPP
+          cat > manifest.json <<'JSON'
+          {
+            "type": "preload-native",
+            "name": "CGM Buttons",
+            "version": "0.1.0",
+            "author": "me",
+            "entry": "libcgm_buttons.so",
+            "minecraft_versions": ["1.26.7*"]
+          }
+          JSON
+      - name: Compile
+        run: |
+          CXX=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++
+          $CXX -shared -fPIC -nostdlib++ stub.cpp -o libpreloader.so -Wl,-soname,libpreloader.so
+          $CXX -shared -fPIC -O2 -std=c++17 -nostdlib++ -fno-exceptions mod.cpp -o libcgm_buttons.so -L. -lpreloader -lEGL -lGLESv2 -llog -ldl
+          zip CGM_Buttons.levipack manifest.json libcgm_buttons.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CGM_Buttons
+          path: CGM_Buttons.levipack
+          
